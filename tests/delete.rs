@@ -233,9 +233,12 @@ cost = "none"
     git(&repo, &["worktree", "add", "-q", &wt2.to_string_lossy()]);
     tree(&wt2.join("node_modules"), &outside, 5);
 
+    // The build output a scan would report: ignored folders no rule explains stop a clean.
     let worktree = |p: &Path| {
         let mut i = item(p, "git.worktrees", ActionKind::WorktreeRemove, 500_000);
         i.repo = Some(repo.to_string_lossy().to_string());
+        let artifacts = [p.join("node_modules"), p.join("packages/a/build")];
+        i.meta.insert("artifacts".into(), serde_json::json!(artifacts.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>()));
         i
     };
     let res = clean::clean(&[worktree(&wt)], &cat, &bg);

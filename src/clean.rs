@@ -11,6 +11,7 @@ use crate::util::{expand, home, iso8601, now, run_capture, tilde};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -662,6 +663,86 @@ fn worktree_artifacts(item: &Item) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Ignored entries of the worktree at `wt` that removing it erases and nothing keeps a copy
+/// of: folders no artifact rule explains (run output, notes, data) and files too big for the
+/// config-file backup. Known build output (`artifacts`), symlinks, and folders holding only
+/// those or nested checkouts (judged by `git::nested_checkouts`) do not count. Relative to
+/// `wt`; a folder is listed once, not again for what is inside it.
+pub fn unbacked_ignored(wt: &Path, listing: &[u8], artifacts: &[PathBuf], cat: &Catalog, max_file_bytes: u64) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for entry in listing.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let rel = PathBuf::from(OsStr::from_bytes(entry.strip_suffix(b"/").unwrap_or(entry)));
+        let abs = wt.join(&rel);
+        if artifacts.iter().any(|a| abs.starts_with(a)) || out.iter().any(|o| rel.starts_with(o)) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(&abs) else { continue };
+        let unbacked = if md.is_dir() {
+            holds_files(&abs, artifacts) && !explained_artifact(&abs, cat)
+        } else {
+            md.is_file() && md.len() > max_file_bytes
+        };
+        if unbacked {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// What the user reads: "runs, notes, save.sav and 2 more".
+pub fn describe_unbacked(paths: &[PathBuf]) -> String {
+    const SHOWN: usize = 3;
+    let names: Vec<String> = paths.iter().take(SHOWN).map(|p| p.display().to_string()).collect();
+    match paths.len().saturating_sub(SHOWN) {
+        0 => names.join(", "),
+        more => format!("{} and {} more", names.join(", "), more),
+    }
+}
+
+/// Whether an ignored folder is build output an artifact rule recognizes, judged the way the
+/// scan's walk does.
+fn explained_artifact(dir: &Path, cat: &Catalog) -> bool {
+    let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else { return false };
+    let name = name.to_string_lossy();
+    let parent = names(&crate::fsutil::read_entries_lite(parent));
+    let children = names(&crate::fsutil::read_entries_lite(dir));
+    cat.enabled_rules().any(|r| r.matches_artifact(&name, dir, &parent, &children))
+}
+
+/// How many folders `holds_files` looks through before it assumes the worst.
+const HOLDS_WALK_LIMIT: usize = 10_000;
+
+/// Whether `dir` holds a file outside nested checkouts and the folders in `skip`. Never
+/// follows symlinks; a folder it cannot read, or too many folders, count as holding files.
+fn holds_files(dir: &Path, skip: &[PathBuf]) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        seen += 1;
+        if seen > HOLDS_WALK_LIMIT {
+            return true;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { return true };
+        let entries: Vec<_> = rd.flatten().collect();
+        if entries.iter().any(|e| e.file_name() == ".git") {
+            continue;
+        }
+        for e in entries {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    let p = e.path();
+                    if !skip.contains(&p) {
+                        stack.push(p);
+                    }
+                }
+                Ok(t) if t.is_symlink() => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// The worktree's HEAD when it is detached at commits no branch or remote branch has, asked
 /// now: commits made after the scan are not in the report.
 fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
@@ -674,9 +755,10 @@ fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
 }
 
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
-/// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
-/// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
-fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
+/// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) and ignored
+/// files no rule explains go with it, and poo cannot stash or rescue them. Refused below
+/// danger mode; warnings in it.
+fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
     let mode = opts.mode;
     let mut warnings = vec![];
     // In use since the scan: an agent, editor or shell opened in it, or a commit, checkout
@@ -705,7 +787,8 @@ fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Resu
         }
         warnings.push("unreachable-commits: detached commits on no branch are lost (dangling until git gc)".into());
     }
-    match git::nested_checkouts(Path::new(&item.path), &worktree_artifacts(item)) {
+    let artifacts = worktree_artifacts(item);
+    match git::nested_checkouts(Path::new(&item.path), &artifacts) {
         Ok(nested) => {
             for n in nested.iter().filter(|n| n.loses.is_some()) {
                 if mode < RiskLevel::Danger {
@@ -718,6 +801,21 @@ fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Resu
             return Err(format!("could not check for checkouts inside it ({}) (needs --dangerously-include-protected)", e));
         }
         Err(e) => warnings.push(format!("nested-checkout: could not check for checkouts inside it ({})", e)),
+    }
+    // Ignored folders no rule explains and big ignored files: no stash or backup takes them.
+    match git::ignored_listing(wt).map(|l| unbacked_ignored(wt, &l, &artifacts, cat, opts.backup.max_file_bytes)) {
+        Some(u) if u.is_empty() => {}
+        Some(u) => {
+            let e = format!("ignored files no rule explains and no backup covers: {}", describe_unbacked(&u));
+            if mode < RiskLevel::Danger {
+                return Err(format!("holds {} (needs --dangerously-include-protected, which erases them)", e));
+            }
+            warnings.push(format!("ignored-data: erases {}", e));
+        }
+        None if mode < RiskLevel::Danger => {
+            return Err("could not list its ignored files (needs --dangerously-include-protected)".into());
+        }
+        None => warnings.push("ignored-data: could not list its ignored files".into()),
     }
     Ok(warnings)
 }
@@ -1118,7 +1216,7 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         warnings.push(format!("app-running: {}", e));
     }
     if item.action.kind == ActionKind::WorktreeRemove {
-        warnings.extend(worktree_admit(item, opts, procs_list)?);
+        warnings.extend(worktree_admit(item, cat, opts, procs_list)?);
     }
     Ok(warnings)
 }
