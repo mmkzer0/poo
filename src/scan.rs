@@ -664,7 +664,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         // Whole worktrees.
         *phase.lock().unwrap() = "checking worktrees".into();
         if let Some(rule) = rule_with_provider(cat, "git-worktrees").into_iter().next() {
-            let wts = worktree_items(rule, &found_projects, &raws, &ctx, cfg);
+            let wts = worktree_items(rule, &found_projects, &raws, &ctx, cfg, cat);
             raws.extend(wts);
         }
         trace(&started, "worktree items");
@@ -709,14 +709,14 @@ fn path_label(path: &Path, rule: &Rule) -> String {
     }
 }
 
-fn worktree_items(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config) -> Vec<Raw> {
+fn worktree_items(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config, cat: &Catalog) -> Vec<Raw> {
     let prs = providers::prs::PrCache::load(cfg.scan.pr_lookup);
-    let items = worktree_items_with(rule, projects, raws, ctx, cfg, &prs);
+    let items = worktree_items_with(rule, projects, raws, ctx, cfg, cat, &prs);
     prs.save();
     items
 }
 
-fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config, prs: &providers::prs::PrCache) -> Vec<Raw> {
+fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config, cat: &Catalog, prs: &providers::prs::PrCache) -> Vec<Raw> {
     let repos: HashMap<PathBuf, &FoundProject> = projects
         .iter()
         .filter(|p| p.kind == "repo")
@@ -732,9 +732,10 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
             let nested: Vec<&Raw> = real_index.within(&p.path).into_iter().map(|i| real[i]).collect();
             let exclude: HashSet<PathBuf> = nested.iter().map(|r| r.path.clone()).collect();
             let nested_bytes: u64 = nested.iter().map(|r| r.sized.as_ref().map_or(0, |s| s.0.bytes)).sum();
-            let artifacts: Vec<PathBuf> = nested.iter().map(|r| r.path.clone()).collect();
+            // Folders the git-ignored rule reports are there because no rule explains them.
+            let artifacts: Vec<PathBuf> = nested.iter().filter(|r| r.origin != "ignored").map(|r| r.path.clone()).collect();
             // git status and ls-files walk the checkout too: ask git while measuring it.
-            let (sized, git) = rayon::join(|| ctx.size_path(&p.path, &exclude), || worktree_git(p, &defaults, &artifacts, cfg, prs));
+            let (sized, git) = rayon::join(|| ctx.size_path(&p.path, &exclude), || worktree_git(p, &defaults, &artifacts, cfg, cat, prs));
             let (s, children) = sized?;
             let pname = p.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let repo_name = p.repo.as_ref().and_then(|r| r.file_name()).map(|s| s.to_string_lossy().to_string());
@@ -776,7 +777,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
                 raw.reasons.push("could not find its repository".into());
                 return Some(raw);
             }
-            let WorktreeGit { default, landed, config_files, dirty, reachable, nested } = git.unwrap_or_default();
+            let WorktreeGit { default, landed, config_files, unbacked, dirty, reachable, nested } = git.unwrap_or_default();
             let merged = landed.as_ref().map_or(false, |l| l.complete());
             raw.meta.insert("merged".into(), Value::Bool(merged));
             if let Some(l) = &landed {
@@ -832,6 +833,21 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
                 }
                 None => {}
             }
+            // Ignored folders no rule explains and big ignored files go with it, unbacked.
+            match unbacked {
+                Some(Ok(u)) if !u.is_empty() => {
+                    let what = crate::clean::describe_unbacked(&u);
+                    raw.tier.get_or_insert(Tier::Review);
+                    raw.reasons.push(format!("holds ignored files no rule explains: {}", what));
+                    raw.risks.push(Risk::new("ignored-data", RiskLevel::Danger, format!("ignored files no rule explains and no backup covers ({}); removing the worktree erases them", what)));
+                }
+                Some(Err(e)) => {
+                    raw.tier.get_or_insert(Tier::Review);
+                    raw.reasons.push(e.clone());
+                    raw.risks.push(Risk::new("ignored-data", RiskLevel::Danger, e));
+                }
+                _ => {}
+            }
             let default_name = default.clone().unwrap_or_default().trim_start_matches("origin/").to_string();
             if merged {
                 raw.reasons.push(landed.as_ref().map(|l| l.describe(&default_name)).unwrap_or_default());
@@ -859,6 +875,8 @@ struct WorktreeGit {
     default: Option<String>,
     landed: Option<git::Landed>,
     config_files: Option<usize>,
+    /// Ignored entries no rule explains and no backup covers (None: not looked, Err: git failed).
+    unbacked: Option<Result<Vec<PathBuf>, String>>,
     dirty: Option<git::DirtyState>,
     reachable: bool,
     /// Checkouts inside it (None: not looked, Err: too much to look through).
@@ -870,7 +888,7 @@ struct WorktreeGit {
 /// The map's lock is only held to find a repository's cell; git runs outside it.
 type RepoDefaults = Mutex<HashMap<PathBuf, Arc<OnceLock<Option<(String, Vec<String>)>>>>>;
 
-fn worktree_git(p: &FoundProject, defaults: &RepoDefaults, artifacts: &[PathBuf], cfg: &Config, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
+fn worktree_git(p: &FoundProject, defaults: &RepoDefaults, artifacts: &[PathBuf], cfg: &Config, cat: &Catalog, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
     if p.kind == "orphan" {
         return None;
     }
@@ -890,16 +908,23 @@ fn worktree_git(p: &FoundProject, defaults: &RepoDefaults, artifacts: &[PathBuf]
         }
     }
     let merged = landed.as_ref().map_or(false, |l| l.complete());
+    let listing = git::ignored_listing(&p.path);
     let config_files = if cfg.backup.config_files {
-        git::small_ignored_files(&p.path, cfg.backup.max_file_bytes).ok().map(|files| files.len())
+        listing.as_deref().and_then(|l| git::small_ignored_files_in(&p.path, l, cfg.backup.max_file_bytes).ok()).map(|files| files.len())
     } else {
         None
     };
+    let unbacked = Some(
+        listing
+            .as_deref()
+            .map(|l| crate::clean::unbacked_ignored(&p.path, l, artifacts, cat, cfg.backup.max_file_bytes))
+            .ok_or_else(|| "could not list its ignored files".to_string()),
+    );
     let dirty = git::dirty_state(&p.path, artifacts);
     let nested = Some(git::nested_checkouts(&p.path, artifacts));
     // Only asked when it decides something: not merged and not on a branch.
     let reachable = !merged && p.branch.is_none() && git::reachable(&repo, &head_ref);
-    Some(WorktreeGit { default, landed, config_files, dirty, reachable, nested })
+    Some(WorktreeGit { default, landed, config_files, unbacked, dirty, reachable, nested })
 }
 
 /// What poo knows about the checkout an item belongs to.
@@ -2351,7 +2376,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         let need_paths: HashSet<PathBuf> = need.iter().map(|p| p.path.clone()).collect();
         raws.retain(|r| !(r.origin == "worktree" && need_paths.contains(&r.path)));
         let non_wt: Vec<Raw> = raws.iter().filter(|r| r.origin != "worktree").cloned().collect();
-        let fresh = worktree_items(rule, &need, &non_wt, &ctx, cfg);
+        let fresh = worktree_items(rule, &need, &non_wt, &ctx, cfg, cat);
         raws.extend(fresh);
         let nested_sizes: HashMap<PathBuf, u64> = raws.iter().filter(|r| r.origin != "worktree" && !r.is_virtual).fold(HashMap::new(), |mut m, r| {
             *m.entry(r.path.clone()).or_default() += r.sized.as_ref().map_or(0, |s| s.0.bytes);

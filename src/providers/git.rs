@@ -453,11 +453,6 @@ pub fn ignored_listing(checkout: &Path) -> Option<Vec<u8>> {
 }
 
 /// Ignored files (not folders) small enough to be config: .env, Local.xcconfig, keys.
-pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBuf>, String> {
-    let listing = ignored_listing(checkout).ok_or("could not list ignored files for backup")?;
-    small_ignored_files_in(checkout, &listing, max_bytes)
-}
-
 pub fn small_ignored_files_in(checkout: &Path, listing: &[u8], max_bytes: u64) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in listing.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {

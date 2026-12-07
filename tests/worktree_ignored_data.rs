@@ -1,8 +1,8 @@
 //! Removing a worktree erases everything git ignores in it. Build output a rule explains comes
 //! back with a rebuild and small config files are backed up, but anything else (run output,
-//! notes, big data files) is gone for good: the clean must refuse such worktrees below danger
-//! mode. Everything runs in a throwaway HOME and POO_HOME. One test: env vars are
-//! process-wide.
+//! notes, big data files) is gone for good: the scan must hold such worktrees for review and
+//! the clean must refuse them below danger mode. Everything runs in a throwaway HOME and
+//! POO_HOME. One test: env vars are process-wide.
 #![cfg(unix)]
 
 use poo::catalog;
@@ -40,8 +40,13 @@ fn ignored_files_no_rule_explains_stop_a_worktree_clean() {
     for d in [&dev, &base.join("poo/config")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    // A small limit keeps the fixtures small: files over 1 KB are not config.
-    std::fs::write(base.join("poo/config/config.toml"), "[scan]\nmin_item_bytes = 1\n[backup]\nmax_file_bytes = 1000\n").unwrap();
+    // Small limits keep the fixtures small: files over 1 KB are not config, ignored folders
+    // over 100 KB are reported on their own by the git-ignored rule.
+    std::fs::write(
+        base.join("poo/config/config.toml"),
+        "[scan]\nmin_item_bytes = 1\n[backup]\nmax_file_bytes = 1000\n[rule_overrides.\"git.ignored\"]\nparams = { min_bytes = 100000 }\n",
+    )
+    .unwrap();
     std::env::set_var("HOME", &home);
     std::env::set_var("POO_HOME", base.join("poo"));
     std::env::set_var("POO_CLEAN_ONLY_UNDER", &home);
@@ -55,7 +60,7 @@ fn ignored_files_no_rule_explains_stop_a_worktree_clean() {
     let repo = dev.join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
     git(&repo, &["init", "-q"]);
-    std::fs::write(repo.join(".gitignore"), "target/\nruns/\nlogs/\n.env\n*.sav\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\nruns/\nbig/\nlogs/\n.env\n*.sav\n").unwrap();
     std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
     std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
     git(&repo, &["add", "-A"]);
@@ -68,28 +73,38 @@ fn ignored_files_no_rule_explains_stop_a_worktree_clean() {
     write(&wt.join(".env"), 10); // config, backed up
     std::fs::create_dir_all(wt.join("logs")).unwrap(); // empty: nothing to lose
     write(&wt.join("runs/trace.bin"), 10); // run output no rule explains
+    write(&wt.join("big/data.bin"), 200_000); // unexplained, and big enough for git.ignored
     write(&wt.join("save.sav"), 2000); // a file too big for the config backup
 
     let opts = ScanOptions { roots: Some(vec![dev.clone()]), no_providers: true, ..Default::default() };
     let report = scan::scan(&cfg, &cat, &opts);
     let p = wt.to_string_lossy();
     let item = report.items.iter().find(|i| i.path == p).unwrap_or_else(|| panic!("no item for {}", p)).clone();
+    let risk = item.risks.iter().find(|r| r.tag == "ignored-data").unwrap_or_else(|| panic!("{:?}", item.risks));
+    assert_eq!(risk.level, RiskLevel::Danger);
+    for (name, listed) in [("runs", true), ("big", true), ("save.sav", true), ("target", false), (".env", false), ("logs", false)] {
+        assert_eq!(risk.message.contains(name), listed, "{}: {}", name, risk.message);
+    }
+    assert!(item.tier.rank() >= Tier::Review.rank(), "{:?}", item.tier);
 
-    // A clean by id, even with --include-in-use, keeps them.
+    // A clean by id, even with --include-in-use and a report that missed it, keeps them.
     let mut stale = item.clone();
+    stale.risks.retain(|r| r.tag != "ignored-data");
     stale.tier = Tier::Cold;
     let force = CleanOptions { mode: RiskLevel::Force, backup: cfg.backup.clone(), ..Default::default() };
     let res = clean::clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     let why = res.results[0].reason.clone().unwrap();
     assert!(why.contains("--dangerously-include-protected"), "{}", why);
-    for (name, listed) in [("runs", true), ("save.sav", true), ("target", false), (".env", false), ("logs", false)] {
+    for (name, listed) in [("runs", true), ("big", true), ("save.sav", true), ("target", false), (".env", false), ("logs", false)] {
         assert_eq!(why.contains(name), listed, "{}: {}", name, why);
     }
-    assert!(wt.join("runs/trace.bin").exists() && wt.join("save.sav").exists());
+    assert!(wt.join("runs/trace.bin").exists() && wt.join("big/data.bin").exists() && wt.join("save.sav").exists());
 
     // Only build output, config and empty folders left: the worktree goes.
-    std::fs::remove_dir_all(wt.join("runs")).unwrap();
+    for gone in ["runs", "big"] {
+        std::fs::remove_dir_all(wt.join(gone)).unwrap();
+    }
     std::fs::remove_file(wt.join("save.sav")).unwrap();
     let res = clean::clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
